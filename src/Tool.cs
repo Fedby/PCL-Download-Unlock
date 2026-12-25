@@ -22,29 +22,138 @@ namespace PCLUnlockTool
         internal static extern void DragFinish(IntPtr hDrop);
         [DllImport("shell32.dll")]
         internal static extern bool IsUserAnAdmin();
-        [DllImport("user32.dll")]
+        [DllImport("user32.dll", SetLastError = true)]
         internal static extern bool ChangeWindowMessageFilterEx(IntPtr hWnd, uint message, uint action, IntPtr pChangeFilterStruct);
+        [DllImport("user32.dll", SetLastError = true)]
+        internal static extern bool ChangeWindowMessageFilter(uint message, uint dwFlag);
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+        private static extern IntPtr GetWindowLongPtr64(IntPtr h, int idx);
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+        private static extern IntPtr GetWindowLong32(IntPtr h, int idx);
+        [DllImport("user32.dll")]
+        internal static extern IntPtr CallWindowProc(IntPtr lpPrev, IntPtr hWnd, uint msg, IntPtr w, IntPtr l);
+        [DllImport("user32.dll")]
+        internal static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GlobalAlloc(uint flags, UIntPtr bytes);
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GlobalLock(IntPtr h);
+        [DllImport("kernel32.dll")]
+        private static extern bool GlobalUnlock(IntPtr h);
+
+        internal static IntPtr GetWindowProc(IntPtr h)
+        {
+            try
+            {
+                if (h == IntPtr.Zero) return IntPtr.Zero;
+                return IntPtr.Size == 8 ? GetWindowLongPtr64(h, -4) : GetWindowLong32(h, -4);
+            }
+            catch { return IntPtr.Zero; }
+        }
 
         internal const uint WM_DROPFILES = 0x0233;
         internal const uint WM_COPYDATA = 0x004A;
         internal const uint WM_COPYGLOBALDATA = 0x0049;
         internal const uint MSGFLT_ALLOW = 1;
 
-        // 管理员（高完整性）进程默认收不到普通权限资源管理器的拖放，UIPI 会拦截
-        // WM_DROPFILES / WM_COPYGLOBALDATA；这里对这些消息放行并登记 WM_DROPFILES 拖放目标。
+        // 管理员（高完整性）进程默认收不到普通权限资源管理器的拖放：UIPI 会拦下
+        // WM_DROPFILES / WM_COPYDATA / WM_COPYGLOBALDATA。这里对进程和每个窗口放行这些
+        // 消息，并用 DragAcceptFiles 登记为旧式拖放目标（不走 OLE，OLE 跨完整性级别不工作）。
         internal static void Enable(Control root)
         {
-            Apply(root.Handle);
-            foreach (Control c in root.Controls) Enable(c);
+            try
+            {
+                ChangeWindowMessageFilter(WM_DROPFILES, MSGFLT_ALLOW);
+                ChangeWindowMessageFilter(WM_COPYDATA, MSGFLT_ALLOW);
+                ChangeWindowMessageFilter(WM_COPYGLOBALDATA, MSGFLT_ALLOW);
+            }
+            catch { }
+            ApplyTree(root);
         }
 
-        private static void Apply(IntPtr h)
+        internal static void ApplyTree(Control c)
+        {
+            if (c == null) return;
+            try { Apply(c.Handle); } catch { }
+            foreach (Control ch in c.Controls) ApplyTree(ch);
+        }
+
+        internal static void Apply(IntPtr h)
         {
             if (h == IntPtr.Zero) return;
             ChangeWindowMessageFilterEx(h, WM_DROPFILES, MSGFLT_ALLOW, IntPtr.Zero);
             ChangeWindowMessageFilterEx(h, WM_COPYDATA, MSGFLT_ALLOW, IntPtr.Zero);
             ChangeWindowMessageFilterEx(h, WM_COPYGLOBALDATA, MSGFLT_ALLOW, IntPtr.Zero);
             DragAcceptFiles(h, true);
+        }
+
+        internal static string ExtractFirstFile(IntPtr hDrop)
+        {
+            try
+            {
+                if (hDrop == IntPtr.Zero) return null;
+                uint n = DragQueryFile(hDrop, 0xFFFFFFFF, null, 0);
+                if (n == 0) return null;
+                StringBuilder sb = new StringBuilder(1024);
+                if (DragQueryFile(hDrop, 0, sb, (uint)sb.Capacity) > 0) return sb.ToString();
+            }
+            finally { DragFinish(hDrop); }
+            return null;
+        }
+
+        // 测试用：在本进程内构造一个合法的 HDROP（DROPFILES + 路径），模拟系统投递的 WM_DROPFILES。
+        internal static IntPtr MakeDropHandle(string path)
+        {
+            byte[] data = Encoding.Unicode.GetBytes(path + "\0\0");
+            int size = 20 + data.Length;
+            IntPtr mem = GlobalAlloc(0x0042, (UIntPtr)(uint)size);
+            if (mem == IntPtr.Zero) return IntPtr.Zero;
+            IntPtr p = GlobalLock(mem);
+            byte[] buf = new byte[size];
+            Array.Copy(BitConverter.GetBytes(20), 0, buf, 0, 4);
+            Array.Copy(BitConverter.GetBytes(0L), 0, buf, 4, 8);
+            Array.Copy(BitConverter.GetBytes(0), 0, buf, 12, 4);
+            Array.Copy(BitConverter.GetBytes(1), 0, buf, 16, 4);
+            Array.Copy(data, 0, buf, 20, data.Length);
+            Marshal.Copy(buf, 0, p, size);
+            GlobalUnlock(mem);
+            return mem;
+        }
+    }
+
+    // 给子控件挂窗口过程：只拦 WM_DROPFILES，其他消息全部转给原来的窗口过程（不破坏 WinForms 行为）。
+    public class DropHook : NativeWindow
+    {
+        private readonly MainForm form;
+        private readonly IntPtr orig;
+
+        private DropHook(MainForm f, IntPtr h, IntPtr origProc)
+        {
+            form = f; orig = origProc;
+            AssignHandle(h);
+        }
+
+        public static DropHook Attach(MainForm f, IntPtr h)
+        {
+            if (h == IntPtr.Zero) return null;
+            IntPtr orig = NativeDrop.GetWindowProc(h);
+            DropHook hk = new DropHook(f, h, orig);
+            return hk;
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == (int)NativeDrop.WM_DROPFILES)
+            {
+                string p = NativeDrop.ExtractFirstFile(m.WParam);
+                if (p != null) form.SetPath(p);
+                m.Result = IntPtr.Zero;
+                return;
+            }
+            if (orig != IntPtr.Zero)
+                m.Result = NativeDrop.CallWindowProc(orig, m.HWnd, (uint)m.Msg, m.WParam, m.LParam);
+            else
+                base.WndProc(ref m);
         }
     }
 
@@ -57,13 +166,8 @@ namespace PCLUnlockTool
         {
             if (m.Msg == (int)NativeDrop.WM_DROPFILES)
             {
-                try
-                {
-                    StringBuilder sb = new StringBuilder(1024);
-                    uint n = NativeDrop.DragQueryFile(m.WParam, 0, sb, (uint)sb.Capacity);
-                    if (n > 0) form.SetPath(sb.ToString());
-                }
-                finally { NativeDrop.DragFinish(m.WParam); }
+                string p = NativeDrop.ExtractFirstFile(m.WParam);
+                if (p != null) form.SetPath(p);
                 return true;
             }
             return false;
@@ -367,10 +471,35 @@ namespace PCLUnlockTool
                 return ok ? 0 : 1;
             }
 
+            if (args.Length >= 2 && args[0] == "--dropselftest")
+                return SelfTest(args[1]);
+
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new MainForm());
             return 0;
+
+            // (unreachable) 保留：自测在下面的分支里
+        }
+
+        [STAThread]
+        private static int SelfTest(string path)
+        {
+            Application.EnableVisualStyles();
+            using (MainForm f = new MainForm())
+            {
+                f.Show();
+                Application.DoEvents();
+                NativeDrop.SendMessage(f.Handle, NativeDrop.WM_DROPFILES, NativeDrop.MakeDropHandle(path), IntPtr.Zero);
+                Application.DoEvents();
+                string got1 = f.GetPath();
+                NativeDrop.SendMessage(f.PathBoxHandle, NativeDrop.WM_DROPFILES, NativeDrop.MakeDropHandle(path), IntPtr.Zero);
+                Application.DoEvents();
+                string got2 = f.GetPath();
+                Console.WriteLine("form=" + got1);
+                Console.WriteLine("edit=" + got2);
+                return (got1 == path && got2 == path) ? 0 : 1;
+            }
         }
     }
 
@@ -380,6 +509,7 @@ namespace PCLUnlockTool
         private TextBox txtLog;
         private Button btnInstall;
         private Button btnUninstall;
+        private readonly List<DropHook> dropHooks = new List<DropHook>();
 
         public MainForm()
         {
@@ -388,7 +518,7 @@ namespace PCLUnlockTool
             ClientSize = new Size(620, 390);
             MinimumSize = new Size(560, 340);
             Font = new Font("Microsoft YaHei UI", 9F);
-            AllowDrop = true;
+            AllowDrop = false;
 
             Label lbl = new Label();
             lbl.Text = "PCL2 文件夹或主程序（可直接把 exe 拖进窗口）：";
@@ -448,25 +578,28 @@ namespace PCLUnlockTool
             txtLog.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
             Controls.Add(txtLog);
 
-            DragEnter += delegate(object s, DragEventArgs e)
-            {
-                if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Copy;
-            };
-            DragDrop += delegate(object s, DragEventArgs e)
-            {
-                string[] files = e.Data.GetData(DataFormats.FileDrop) as string[];
-                if (files != null && files.Length > 0) txtPath.Text = files[0];
-            };
-
-            // 管理员模式下 OLE 拖放会被 UIPI 拦截，改用 WM_DROPFILES 通道并放行消息
+            // 不走 OLE 拖放（管理员模式下跨完整性级别会被 UIPI 拦掉）：统一用旧式 WM_DROPFILES 通道。
+            // 主窗口在 WndProc 里处理；每个子控件挂窗口过程（仅拦 WM_DROPFILES，其余转回原过程）。
             Application.AddMessageFilter(new DropMessageFilter(this));
             Load += delegate
             {
-                try { NativeDrop.Enable(this); } catch { }
+                try
+                {
+                    NativeDrop.Enable(this);
+                    foreach (Control c in AllControls(this))
+                    {
+                        if (c == this) continue;
+                        IntPtr h = c.Handle;
+                        DropHook hk = DropHook.Attach(this, h);
+                        if (hk != null) dropHooks.Add(hk);
+                        NativeDrop.Apply(h);
+                    }
+                }
+                catch { }
                 try
                 {
                     if (NativeDrop.IsUserAnAdmin() && tip != null)
-                        tip.Text = tip.Text + "\r\n提示：当前为管理员模式，若拖放仍被系统拦截，请用「浏览...」选择文件夹或直接粘贴路径。";
+                        tip.Text = tip.Text + "\r\n提示：当前为管理员模式，拖放已启用（直接拖 PCL2 的 exe 或文件夹到窗口即可）。";
                 }
                 catch { }
             };
@@ -482,6 +615,35 @@ namespace PCLUnlockTool
         public void SetPath(string p)
         {
             if (txtPath != null && !string.IsNullOrEmpty(p)) txtPath.Text = p.Trim().Trim('"');
+        }
+
+        public string GetPath()
+        {
+            return txtPath == null ? "" : txtPath.Text;
+        }
+
+        public IntPtr PathBoxHandle
+        {
+            get { return txtPath == null ? IntPtr.Zero : txtPath.Handle; }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == (int)NativeDrop.WM_DROPFILES)
+            {
+                string p = NativeDrop.ExtractFirstFile(m.WParam);
+                if (p != null) SetPath(p);
+                m.Result = IntPtr.Zero;
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        private static IEnumerable<Control> AllControls(Control root)
+        {
+            yield return root;
+            foreach (Control c in root.Controls)
+                foreach (Control d in AllControls(c)) yield return d;
         }
 
         private void DoInstall()

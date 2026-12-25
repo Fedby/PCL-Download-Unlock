@@ -1,7 +1,7 @@
 # PCL2 下载解锁工具（单文件 EXE）
 
 `PCLUnlockTool.exe` 把「安装」和「卸载」都做进了一个文件里，内嵌插件 DLL，不需要任何额外文件。
-发行商：`Fedby`（CompanyName），版本 1.0.1.0。
+发行商：`Fedby`（CompanyName），版本 1.0.2.0。
 
 ## 界面用法
 
@@ -12,7 +12,7 @@
 3. 点 **卸载还原** → 还原/删除配置并删除 `PCLUnlock.dll`；
 4. 日志框会实时显示每一步结果。
 
-以管理员身份运行时窗口同样可以接收拖放（工具对 `WM_DROPFILES`/`WM_COPYDATA` 放行了 UIPI 过滤，并保留 `AllowDrop`）；若 Windows 仍拦截来自非特权资源管理器的拖放，请用「浏览...」选择或直接粘贴路径。
+以管理员身份运行时同样可以拖放：工具不使用 OLE 拖放（跨完整性级别会被 UIPI 拦截），而是走 `WM_DROPFILES` 通道——对进程和每个窗口放行 `WM_DROPFILES`/`WM_COPYDATA`/`WM_COPYGLOBALDATA`，所有控件调用 `DragAcceptFiles`，主窗口与子控件分别挂接拖放处理；拖到窗口任意位置都有效。
 
 ## 命令行用法
 

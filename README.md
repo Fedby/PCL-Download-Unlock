@@ -5,14 +5,14 @@
 
 ## 界面用法
 
-双击运行：
+**右键 `PCLUnlockTool.exe` → 「以管理员身份运行」**（写 `E:\download` 等目录、以及拖放都需要管理员权限）：
 
 1. 选择 PCL2 所在文件夹（或把 `Plain Craft Launcher 2.exe` 直接拖进窗口）；
 2. 点 **安装解锁** → 释放 `PCLUnlock.dll` 并写入 `Plain Craft Launcher 2.exe.config`；
 3. 点 **卸载还原** → 还原/删除配置并删除 `PCLUnlock.dll`；
 4. 日志框会实时显示每一步结果。
 
-以管理员身份运行时同样可以拖放：工具不使用 OLE 拖放（跨完整性级别会被 UIPI 拦截），而是走 `WM_DROPFILES` 通道——对进程和每个窗口放行 `WM_DROPFILES`/`WM_COPYDATA`/`WM_COPYGLOBALDATA`，所有控件调用 `DragAcceptFiles`，主窗口与子控件分别挂接拖放处理；拖到窗口任意位置都有效。
+管理员模式下窗口同样可以拖放：工具不使用 OLE 拖放（跨完整性级别会被 UIPI 拦截），而是走 `WM_DROPFILES` 通道——对进程和每个窗口放行 `WM_DROPFILES`/`WM_COPYDATA`/`WM_COPYGLOBALDATA`，所有控件调用 `DragAcceptFiles`，主窗口与子控件分别挂接拖放处理；拖到窗口任意位置都有效。
 
 ## 命令行用法
 
@@ -47,7 +47,7 @@ PCL 自身日志里不再出现 `加载器 LoaderTask`2 关闭下载`。
 
 ## 目标目录写入被拒时
 
-若工具提示「访问被拒绝」，先完全关闭正在运行的 PCL2，再右键工具 → 以管理员身份运行。
+如果提示「访问被拒绝」，请完全关闭正在运行的 PCL2，并确认工具是以管理员身份启动的。
 
 ## 源码与构建
 

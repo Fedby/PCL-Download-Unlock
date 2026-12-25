@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -8,9 +8,67 @@ using System.Text;
 using System.Windows.Forms;
 using System.Xml;
 using System.Threading;
+using System.Runtime.InteropServices;
 
 namespace PCLUnlockTool
 {
+    internal static class NativeDrop
+    {
+        [DllImport("shell32.dll")]
+        internal static extern void DragAcceptFiles(IntPtr hWnd, bool fAccept);
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        internal static extern uint DragQueryFile(IntPtr hDrop, uint iFile, StringBuilder lpszFile, uint cch);
+        [DllImport("shell32.dll")]
+        internal static extern void DragFinish(IntPtr hDrop);
+        [DllImport("shell32.dll")]
+        internal static extern bool IsUserAnAdmin();
+        [DllImport("user32.dll")]
+        internal static extern bool ChangeWindowMessageFilterEx(IntPtr hWnd, uint message, uint action, IntPtr pChangeFilterStruct);
+
+        internal const uint WM_DROPFILES = 0x0233;
+        internal const uint WM_COPYDATA = 0x004A;
+        internal const uint WM_COPYGLOBALDATA = 0x0049;
+        internal const uint MSGFLT_ALLOW = 1;
+
+        // 管理员（高完整性）进程默认收不到普通权限资源管理器的拖放，UIPI 会拦截
+        // WM_DROPFILES / WM_COPYGLOBALDATA；这里对这些消息放行并登记 WM_DROPFILES 拖放目标。
+        internal static void Enable(Control root)
+        {
+            Apply(root.Handle);
+            foreach (Control c in root.Controls) Enable(c);
+        }
+
+        private static void Apply(IntPtr h)
+        {
+            if (h == IntPtr.Zero) return;
+            ChangeWindowMessageFilterEx(h, WM_DROPFILES, MSGFLT_ALLOW, IntPtr.Zero);
+            ChangeWindowMessageFilterEx(h, WM_COPYDATA, MSGFLT_ALLOW, IntPtr.Zero);
+            ChangeWindowMessageFilterEx(h, WM_COPYGLOBALDATA, MSGFLT_ALLOW, IntPtr.Zero);
+            DragAcceptFiles(h, true);
+        }
+    }
+
+    public class DropMessageFilter : IMessageFilter
+    {
+        private readonly MainForm form;
+        public DropMessageFilter(MainForm f) { form = f; }
+
+        public bool PreFilterMessage(ref Message m)
+        {
+            if (m.Msg == (int)NativeDrop.WM_DROPFILES)
+            {
+                try
+                {
+                    StringBuilder sb = new StringBuilder(1024);
+                    uint n = NativeDrop.DragQueryFile(m.WParam, 0, sb, (uint)sb.Capacity);
+                    if (n > 0) form.SetPath(sb.ToString());
+                }
+                finally { NativeDrop.DragFinish(m.WParam); }
+                return true;
+            }
+            return false;
+        }
+    }
     public static class Installer
     {
         public static string ResolveExe(string input)
@@ -400,12 +458,30 @@ namespace PCLUnlockTool
                 if (files != null && files.Length > 0) txtPath.Text = files[0];
             };
 
+            // 管理员模式下 OLE 拖放会被 UIPI 拦截，改用 WM_DROPFILES 通道并放行消息
+            Application.AddMessageFilter(new DropMessageFilter(this));
+            Load += delegate
+            {
+                try { NativeDrop.Enable(this); } catch { }
+                try
+                {
+                    if (NativeDrop.IsUserAnAdmin() && tip != null)
+                        tip.Text = tip.Text + "\r\n提示：当前为管理员模式，若拖放仍被系统拦截，请用「浏览...」选择文件夹或直接粘贴路径。";
+                }
+                catch { }
+            };
+
             try
             {
                 string selfExe = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Plain Craft Launcher 2.exe");
                 if (File.Exists(selfExe)) txtPath.Text = AppDomain.CurrentDomain.BaseDirectory;
             }
             catch { }
+        }
+
+        public void SetPath(string p)
+        {
+            if (txtPath != null && !string.IsNullOrEmpty(p)) txtPath.Text = p.Trim().Trim('"');
         }
 
         private void DoInstall()
